@@ -40,9 +40,11 @@ Environment:
                    sends an order and never writes state
 """
 
+import http.client
 import json
 import math
 import os
+import subprocess
 import sys
 import time
 import urllib.error
@@ -86,6 +88,20 @@ def log(msg):
     print(f"[{stamp}] {msg}", flush=True)
 
 
+def _curl_json(url, payload, hdrs, timeout):
+    """Fallback transport: curl survives proxy paths that break urllib."""
+    cmd = ["curl", "-sS", "--max-time", str(timeout), "-H", "Accept: application/json"]
+    for key, value in hdrs.items():
+        cmd += ["-H", f"{key}: {value}"]
+    if payload is not None:
+        cmd += ["-X", "POST", "--data-binary", json.dumps(payload)]
+    cmd.append(url)
+    out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 10)
+    if out.returncode != 0:
+        raise RuntimeError(f"curl failed ({out.returncode}): {out.stderr.strip()[:200]}")
+    return json.loads(out.stdout)
+
+
 def http_json(url, payload=None, headers=None, timeout=20):
     data = None
     hdrs = {"User-Agent": USER_AGENT, "Accept": "application/json"}
@@ -94,9 +110,32 @@ def http_json(url, payload=None, headers=None, timeout=20):
         hdrs["Content-Type"] = "application/json"
     if headers:
         hdrs.update(headers)
-    req = urllib.request.Request(url, data=data, headers=hdrs)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode())
+    # Reads (GETs and the Hyperliquid info POST) are idempotent: retry with
+    # backoff, then fall back to curl. Order POSTs keep single-attempt here;
+    # api_post_order owns their idempotent retry loop.
+    idempotent = payload is None or url == HL_INFO
+    attempts = 4 if idempotent else 1
+    last = None
+    for attempt in range(attempts):
+        req = urllib.request.Request(url, data=data, headers=hdrs)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                try:
+                    raw = resp.read()
+                except http.client.IncompleteRead as err:
+                    # Proxy sometimes drops the final chunk terminator after
+                    # a complete body; partial bytes that parse are the answer.
+                    raw = err.partial
+                return json.loads(raw.decode())
+        except urllib.error.HTTPError:
+            raise
+        except Exception as exc:
+            last = exc
+            if attempt + 1 < attempts:
+                time.sleep(1.5 * (attempt + 1))
+    if idempotent:
+        return _curl_json(url, payload, hdrs, timeout)
+    raise last
 
 
 def hl(payload):
