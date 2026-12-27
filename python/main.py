@@ -112,9 +112,13 @@ def http_json(url, payload=None, headers=None, timeout=20):
         hdrs.update(headers)
     # Reads (GETs and the Hyperliquid info POST) are idempotent: retry with
     # backoff, then fall back to curl. Order POSTs keep single-attempt here;
-    # api_post_order owns their idempotent retry loop.
-    idempotent = payload is None or url == HL_INFO
-    attempts = 4 if idempotent else 1
+    # api_post_order owns their idempotent retry loop. Hyperliquid is the
+    # exception: the shared egress IP is rate-limited (HTTP 429 seen
+    # 2026-12-27), so HL reads get at most one extra attempt and never
+    # retry a 429 -- callers degrade to cached data instead of hammering.
+    is_hl = url == HL_INFO
+    idempotent = payload is None or is_hl
+    attempts = 2 if is_hl else (4 if idempotent else 1)
     last = None
     for attempt in range(attempts):
         req = urllib.request.Request(url, data=data, headers=hdrs)
@@ -129,10 +133,12 @@ def http_json(url, payload=None, headers=None, timeout=20):
                 return json.loads(raw.decode())
         except urllib.error.HTTPError as exc:
             last = exc
-            # Hyperliquid rate-limits the shared egress IP (HTTP 429 seen
-            # 2026-12-27, killing whole ticks). Idempotent reads back off
-            # and retry; order POSTs still raise immediately.
-            if idempotent and exc.code in (429, 500, 502, 503, 504) \
+            # A Hyperliquid 429 raises immediately: retrying it (the old
+            # 5/10/20s backoff, ee7095c) still burned quota and skipped
+            # ticks at 12:37/12:52 WIB 2026-12-27. Cached candles/mids
+            # carry the tick instead. Other idempotent reads back off.
+            if idempotent and not (is_hl and exc.code == 429) \
+                    and exc.code in (429, 500, 502, 503, 504) \
                     and attempt + 1 < attempts:
                 retry_after = exc.headers.get("Retry-After") if exc.headers else None
                 try:
@@ -148,12 +154,17 @@ def http_json(url, payload=None, headers=None, timeout=20):
             last = exc
             if attempt + 1 < attempts:
                 time.sleep(1.5 * (attempt + 1))
-    if idempotent:
+    if idempotent and not is_hl:
         return _curl_json(url, payload, hdrs, timeout)
     raise last
 
 
+HL_REQUESTS = 0
+
+
 def hl(payload):
+    global HL_REQUESTS
+    HL_REQUESTS += 1
     return http_json(HL_INFO, payload)
 
 
@@ -213,78 +224,156 @@ def ema(values, span):
     return out
 
 
-def fetch_market():
-    """Return {coin: {mid, score, ret6, ret24, ema_gap, funding}} or None."""
-    now_ms = int(time.time() * 1000)
-    # Hyperliquid occasionally answers a well-formed info POST with a
-    # bare JSON null (seen 2026-12-27: whole tick died iterating it).
-    # Treat null as a transient miss: retry, then degrade per-coin
-    # instead of skipping the tick.
-    mids = None
-    for _ in range(3):
+# Hyperliquid request budget per tick: the shared egress IP 429s under
+# the old pattern (allMids + metaAndAssetCtxs + 7x candleSnapshot = 9
+# requests, multiplied by retries). Now: allMids once (live mids for
+# every coin), funding cached 50m (it is only a guard), and closed 1h
+# candles cached per coin in the state file -- a coin refetches at most
+# once per hour, at most 2 refreshes per tick, 1.2s apart. The signal
+# is unchanged: closed closes plus the live mid as the in-progress
+# candle's close, exactly what candleSnapshot returned before.
+FUNDING_TTL_S = 50 * 60
+CANDLE_REFRESH_PER_TICK = 2
+CANDLE_MAX_STALE_S = 3 * 3600     # last closed candle older -> skip coin
+MID_MAX_STALE_S = 45 * 60         # cached mids older -> skip tick
+HL_GAP_S = 1.2                    # pause between Hyperliquid requests
+
+
+def _closed_candles(candles, now_ms):
+    """[[open_ms, close], ...] for fully closed 1h candles, oldest first."""
+    out = []
+    for c in candles or []:
+        if not isinstance(c, dict):
+            continue
         try:
-            mids = hl({"type": "allMids"})
-        except Exception as exc:  # e.g. HTTP 429 after backoff retries
-            log(f"allMids fetch failed ({exc}); using last closes as mids")
-            mids = {}
-            break
-        if isinstance(mids, dict):
-            break
-        time.sleep(1.5)
-    if not isinstance(mids, dict):
-        log("allMids returned no usable data; using last closes as mids")
-        mids = {}
-    funding = {}
+            t, close = int(c["t"]), float(c["c"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if close > 0 and t + 3600_000 <= now_ms:
+            out.append([t, close])
+    out.sort()
+    return out[-72:]
+
+
+def fetch_market(state):
+    """Return {coin: {mid, score, ret6, ret24, ema_gap, funding}} or None."""
+    global HL_REQUESTS
+    HL_REQUESTS = 0
+    now = time.time()
+    now_ms = int(now * 1000)
+    cache = state.setdefault("hl_cache", {})
+    candle_cache = cache.setdefault("candles", {})
+    stats = {"candle_cache_hits": 0, "stale": []}
+
+    # Live mids for all coins in one request; on failure fall back to
+    # last tick's mids while they are still reasonably fresh.
+    mids, mids_stale_s = {}, None
     try:
-        meta_ctxs = hl({"type": "metaAndAssetCtxs"})
-        if not (isinstance(meta_ctxs, list) and len(meta_ctxs) == 2):
-            raise ValueError(f"unexpected metaAndAssetCtxs payload: {type(meta_ctxs).__name__}")
-        meta, ctxs = meta_ctxs
-        for asset, ctx in zip(meta.get("universe", []), ctxs or []):
-            try:
-                funding[asset["name"]] = float(ctx.get("funding", 0.0))
-            except (TypeError, ValueError):
-                pass
-    except Exception as exc:  # funding is a guard, not a hard dependency
-        log(f"funding fetch failed ({exc}); continuing without it")
+        got = hl({"type": "allMids"})
+        if isinstance(got, dict) and got:
+            mids = {c: float(got[c]) for c in COINS if float(got.get(c) or 0) > 0}
+    except Exception as exc:
+        log(f"allMids fetch failed ({exc})")
+    if mids:
+        cache["mids"] = {"at": now, "values": mids}
+    else:
+        saved = cache.get("mids") or {}
+        age = now - float(saved.get("at") or 0)
+        if saved.get("values") and age <= MID_MAX_STALE_S:
+            mids, mids_stale_s = saved["values"], age
+            stats["stale"].append(f"mids{age / 60:.0f}m")
+            log(f"using cached mids from {age / 60:.0f}m ago")
+        else:
+            log("allMids unavailable and cached mids too stale; skipping tick")
+            return None
+
+    # Funding guard data, cached: hourly funding moves slowly and the
+    # guard only halves a target at extremes.
+    funding = {}
+    saved_funding = cache.get("funding") or {}
+    if now - float(saved_funding.get("at") or 0) <= FUNDING_TTL_S \
+            and saved_funding.get("values"):
+        funding = saved_funding["values"]
+    else:
+        time.sleep(HL_GAP_S)
+        try:
+            meta_ctxs = hl({"type": "metaAndAssetCtxs"})
+            if not (isinstance(meta_ctxs, list) and len(meta_ctxs) == 2):
+                raise ValueError("unexpected metaAndAssetCtxs payload")
+            meta, ctxs = meta_ctxs
+            for asset, ctx in zip(meta.get("universe", []), ctxs or []):
+                try:
+                    funding[asset["name"]] = float(ctx.get("funding", 0.0))
+                except (TypeError, ValueError):
+                    pass
+            if funding:
+                cache["funding"] = {"at": now, "values": funding}
+        except Exception as exc:  # funding is a guard, not a hard dependency
+            age = now - float(saved_funding.get("at") or 0)
+            if saved_funding.get("values") and age <= CANDLE_MAX_STALE_S:
+                funding = saved_funding["values"]
+                stats["stale"].append(f"funding{age / 60:.0f}m")
+                log(f"funding fetch failed ({exc}); using cached funding "
+                    f"from {age / 60:.0f}m ago")
+            else:
+                log(f"funding fetch failed ({exc}); continuing without it")
+
+    # Which coins need a candle refetch? Only when a newer closed 1h
+    # candle exists than the cache holds. Seed missing coins at once
+    # (first tick after deploy), cap routine refreshes per tick,
+    # oldest cache first, and stop fetching entirely on a 429.
+    hour_start_ms = now_ms - (now_ms % 3600_000)
+    due, seed = [], []
+    for coin in COINS:
+        entry = candle_cache.get(coin) or {}
+        rows = entry.get("rows") or []
+        if len(rows) < 48:
+            seed.append(coin)
+        elif rows[-1][0] < hour_start_ms - 3600_000:
+            due.append((rows[-1][0], coin))
+    refresh = seed + [c for _, c in sorted(due)][:CANDLE_REFRESH_PER_TICK]
+    for coin in refresh:
+        time.sleep(HL_GAP_S)
+        try:
+            candles = hl({
+                "type": "candleSnapshot",
+                "req": {
+                    "coin": coin,
+                    "interval": "1h",
+                    "startTime": now_ms - 72 * 3600 * 1000,
+                    "endTime": now_ms,
+                },
+            })
+        except Exception as exc:
+            log(f"{coin}: candleSnapshot failed ({exc}); keeping cache")
+            if getattr(exc, "code", None) == 429:
+                log("rate limited; no more candle fetches this tick")
+                break
+            continue
+        rows = _closed_candles(candles, now_ms)
+        if len(rows) >= 48:
+            candle_cache[coin] = {"at": now, "rows": rows}
+        else:
+            log(f"{coin}: only {len(rows)} closed hourly candles, keeping cache")
 
     market = {}
     for coin in COINS:
-        candles = None
-        rate_limited = False
-        for _ in range(3):
-            try:
-                candles = hl({
-                    "type": "candleSnapshot",
-                    "req": {
-                        "coin": coin,
-                        "interval": "1h",
-                        "startTime": now_ms - 72 * 3600 * 1000,
-                        "endTime": now_ms,
-                    },
-                })
-            except Exception as exc:  # e.g. HTTP 429 after backoff retries
-                log(f"{coin}: candleSnapshot failed ({exc}), skipping coin")
-                candles = None
-                rate_limited = getattr(exc, "code", None) == 429
-                break
-            if isinstance(candles, list):
-                break
-            time.sleep(1.5)
-        if not isinstance(candles, list):
-            log(f"{coin}: candleSnapshot returned no usable data, skipping coin")
-            if rate_limited:
-                # Remaining coins would hit the same limit; trade the
-                # partial universe already fetched instead of hammering.
-                log("rate limited; stopping candle fetches for this tick")
-                break
+        entry = candle_cache.get(coin) or {}
+        rows = entry.get("rows") or []
+        if len(rows) < 48:
+            log(f"{coin}: no usable candle cache, skipping coin")
             continue
-        closes = [float(c["c"]) for c in candles
-                  if isinstance(c, dict) and float(c.get("c") or 0) > 0]
-        if len(closes) < 49:
-            log(f"{coin}: only {len(closes)} hourly candles, skipping coin")
+        last_closed_age = now - (rows[-1][0] + 3600_000) / 1000
+        if last_closed_age > CANDLE_MAX_STALE_S:
+            log(f"{coin}: candle cache {last_closed_age / 3600:.1f}h stale, "
+                f"skipping coin")
             continue
-        mid = float(mids.get(coin) or closes[-1])
+        if coin not in refresh:
+            stats["candle_cache_hits"] += 1
+        if last_closed_age > 3600:
+            stats["stale"].append(f"{coin}candle{last_closed_age / 3600:.1f}h")
+        mid = float(mids.get(coin) or rows[-1][1])
+        closes = [r[1] for r in rows] + [mid]
         ret6 = closes[-1] / closes[-7] - 1.0
         ret24 = closes[-1] / closes[-25] - 1.0
         ema_gap = ema(closes, 12) / ema(closes, 48) - 1.0
@@ -298,6 +387,9 @@ def fetch_market():
             "score": score,
             "funding": funding.get(coin, 0.0),
         }
+    log(f"hl_requests={HL_REQUESTS} candle_cache_hits="
+        f"{stats['candle_cache_hits']}/{len(COINS)} "
+        f"stale={stats['stale'] or 'none'}")
     if len(market) < 5:
         # A thin partial universe would concentrate targets on the few
         # fetched coins while untouched positions stay on; skip instead.
@@ -462,12 +554,14 @@ def tick():
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     try:
-        market = fetch_market()
+        market = fetch_market(state)
     except Exception as exc:
         log(f"price feed failed ({exc}); skipping tick")
+        save_state(state)  # keep any candle/mid cache fetched this tick
         return
     if not market:
         log("price feed returned no usable coins; skipping tick")
+        save_state(state)
         return
     for coin in COINS:
         m = market.get(coin)
