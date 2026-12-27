@@ -251,12 +251,23 @@ def fmt_num(x):
     return f"{x:.8g}"
 
 
+QTY_INCREMENT = {"BTC": 0.00001, "ETH": 0.0001, "SOL": 0.01, "HYPE": 0.01,
+                 "XRP": 1.0, "NEAR": 0.1, "ZEC": 0.01}
+
+
+def floor_qty(coin, qty):
+    inc = QTY_INCREMENT.get(coin, 0.01)
+    return math.floor(qty / inc) * inc
+
+
 def send_order(state, coin, side, notional_usd, mid, effect, plan):
     """One marketable-limit slice. Appends to plan in dry-run."""
     if notional_usd <= 0 or mid <= 0:
         return
     limit = mid * 1.0015 if side == "buy" else mid * 0.9985
-    qty = notional_usd / mid
+    qty = floor_qty(coin, notional_usd / mid)
+    if qty <= 0:
+        return
     state["counter"] += 1
     body = {
         "client_order_id": f"mf1.{COMMIT8}.{state['counter']}",
