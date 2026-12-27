@@ -108,11 +108,20 @@ def api_get(path):
 
 
 def api_post_order(body):
-    return http_json(
-        API_URL + "/v1/orders",
-        body,
-        headers={"Authorization": f"Bearer {API_KEY}"},
-    )
+    last = None
+    for _ in range(4):
+        try:
+            return http_json(
+                API_URL + "/v1/orders",
+                body,
+                headers={"Authorization": f"Bearer {API_KEY}"},
+            )
+        except urllib.error.HTTPError:
+            raise
+        except Exception as exc:  # same client_order_id: retry is idempotent
+            last = exc
+            time.sleep(1.5)
+    raise last
 
 
 # ---------------------------------------------------------------- state
@@ -260,11 +269,19 @@ def floor_qty(coin, qty):
     return math.floor(qty / inc) * inc
 
 
+def round_tick(price):
+    """Hyperliquid prices carry at most 5 significant figures."""
+    if price <= 0:
+        return price
+    digits = 4 - math.floor(math.log10(price))
+    return round(price, max(digits, 0))
+
+
 def send_order(state, coin, side, notional_usd, mid, effect, plan):
     """One marketable-limit slice. Appends to plan in dry-run."""
     if notional_usd <= 0 or mid <= 0:
         return
-    limit = mid * 1.0015 if side == "buy" else mid * 0.9985
+    limit = round_tick(mid * 1.0015 if side == "buy" else mid * 0.9985)
     qty = floor_qty(coin, notional_usd / mid)
     if qty <= 0:
         return
