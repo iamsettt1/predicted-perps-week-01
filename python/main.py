@@ -127,7 +127,22 @@ def http_json(url, payload=None, headers=None, timeout=20):
                     # a complete body; partial bytes that parse are the answer.
                     raw = err.partial
                 return json.loads(raw.decode())
-        except urllib.error.HTTPError:
+        except urllib.error.HTTPError as exc:
+            last = exc
+            # Hyperliquid rate-limits the shared egress IP (HTTP 429 seen
+            # 2026-12-27, killing whole ticks). Idempotent reads back off
+            # and retry; order POSTs still raise immediately.
+            if idempotent and exc.code in (429, 500, 502, 503, 504) \
+                    and attempt + 1 < attempts:
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                try:
+                    wait = min(float(retry_after), 60.0)
+                except (TypeError, ValueError):
+                    wait = 5.0 * (2 ** attempt)
+                log(f"HTTP {exc.code} on read; backing off {wait:.0f}s "
+                    f"(attempt {attempt + 1}/{attempts})")
+                time.sleep(wait)
+                continue
             raise
         except Exception as exc:
             last = exc
@@ -207,7 +222,12 @@ def fetch_market():
     # instead of skipping the tick.
     mids = None
     for _ in range(3):
-        mids = hl({"type": "allMids"})
+        try:
+            mids = hl({"type": "allMids"})
+        except Exception as exc:  # e.g. HTTP 429 after backoff retries
+            log(f"allMids fetch failed ({exc}); using last closes as mids")
+            mids = {}
+            break
         if isinstance(mids, dict):
             break
         time.sleep(1.5)
@@ -231,21 +251,33 @@ def fetch_market():
     market = {}
     for coin in COINS:
         candles = None
+        rate_limited = False
         for _ in range(3):
-            candles = hl({
-                "type": "candleSnapshot",
-                "req": {
-                    "coin": coin,
-                    "interval": "1h",
-                    "startTime": now_ms - 72 * 3600 * 1000,
-                    "endTime": now_ms,
-                },
-            })
+            try:
+                candles = hl({
+                    "type": "candleSnapshot",
+                    "req": {
+                        "coin": coin,
+                        "interval": "1h",
+                        "startTime": now_ms - 72 * 3600 * 1000,
+                        "endTime": now_ms,
+                    },
+                })
+            except Exception as exc:  # e.g. HTTP 429 after backoff retries
+                log(f"{coin}: candleSnapshot failed ({exc}), skipping coin")
+                candles = None
+                rate_limited = getattr(exc, "code", None) == 429
+                break
             if isinstance(candles, list):
                 break
             time.sleep(1.5)
         if not isinstance(candles, list):
             log(f"{coin}: candleSnapshot returned no usable data, skipping coin")
+            if rate_limited:
+                # Remaining coins would hit the same limit; trade the
+                # partial universe already fetched instead of hammering.
+                log("rate limited; stopping candle fetches for this tick")
+                break
             continue
         closes = [float(c["c"]) for c in candles
                   if isinstance(c, dict) and float(c.get("c") or 0) > 0]
@@ -266,7 +298,12 @@ def fetch_market():
             "score": score,
             "funding": funding.get(coin, 0.0),
         }
-    return market or None
+    if len(market) < 5:
+        # A thin partial universe would concentrate targets on the few
+        # fetched coins while untouched positions stay on; skip instead.
+        log(f"only {len(market)}/{len(COINS)} coins fetched; skipping tick")
+        return None
+    return market
 
 
 def target_weights(market):
