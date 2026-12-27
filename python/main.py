@@ -156,6 +156,13 @@ def http_json(url, payload=None, headers=None, timeout=20):
                 time.sleep(1.5 * (attempt + 1))
     if idempotent and not is_hl:
         return _curl_json(url, payload, hdrs, timeout)
+    if is_hl and not isinstance(last, urllib.error.HTTPError):
+        # Transport/parse breakage (proxy truncating the body mid-JSON,
+        # remote closed -- seen on candleSnapshot 2026-12-27 13:07 WIB,
+        # SOL/HYPE/NEAR) is not a rate limit: one curl attempt survives
+        # the proxy path that breaks urllib. An HTTPError (429 above
+        # all) never falls back, so this cannot hammer a limited IP.
+        return _curl_json(url, payload, hdrs, timeout)
     raise last
 
 
