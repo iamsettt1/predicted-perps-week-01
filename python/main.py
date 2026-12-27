@@ -201,11 +201,26 @@ def ema(values, span):
 def fetch_market():
     """Return {coin: {mid, score, ret6, ret24, ema_gap, funding}} or None."""
     now_ms = int(time.time() * 1000)
-    mids = hl({"type": "allMids"})
+    # Hyperliquid occasionally answers a well-formed info POST with a
+    # bare JSON null (seen 2026-12-27: whole tick died iterating it).
+    # Treat null as a transient miss: retry, then degrade per-coin
+    # instead of skipping the tick.
+    mids = None
+    for _ in range(3):
+        mids = hl({"type": "allMids"})
+        if isinstance(mids, dict):
+            break
+        time.sleep(1.5)
+    if not isinstance(mids, dict):
+        log("allMids returned no usable data; using last closes as mids")
+        mids = {}
     funding = {}
     try:
-        meta, ctxs = hl({"type": "metaAndAssetCtxs"})
-        for asset, ctx in zip(meta.get("universe", []), ctxs):
+        meta_ctxs = hl({"type": "metaAndAssetCtxs"})
+        if not (isinstance(meta_ctxs, list) and len(meta_ctxs) == 2):
+            raise ValueError(f"unexpected metaAndAssetCtxs payload: {type(meta_ctxs).__name__}")
+        meta, ctxs = meta_ctxs
+        for asset, ctx in zip(meta.get("universe", []), ctxs or []):
             try:
                 funding[asset["name"]] = float(ctx.get("funding", 0.0))
             except (TypeError, ValueError):
@@ -215,16 +230,25 @@ def fetch_market():
 
     market = {}
     for coin in COINS:
-        candles = hl({
-            "type": "candleSnapshot",
-            "req": {
-                "coin": coin,
-                "interval": "1h",
-                "startTime": now_ms - 72 * 3600 * 1000,
-                "endTime": now_ms,
-            },
-        })
-        closes = [float(c["c"]) for c in candles if float(c["c"]) > 0]
+        candles = None
+        for _ in range(3):
+            candles = hl({
+                "type": "candleSnapshot",
+                "req": {
+                    "coin": coin,
+                    "interval": "1h",
+                    "startTime": now_ms - 72 * 3600 * 1000,
+                    "endTime": now_ms,
+                },
+            })
+            if isinstance(candles, list):
+                break
+            time.sleep(1.5)
+        if not isinstance(candles, list):
+            log(f"{coin}: candleSnapshot returned no usable data, skipping coin")
+            continue
+        closes = [float(c["c"]) for c in candles
+                  if isinstance(c, dict) and float(c.get("c") or 0) > 0]
         if len(closes) < 49:
             log(f"{coin}: only {len(closes)} hourly candles, skipping coin")
             continue
