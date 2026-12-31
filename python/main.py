@@ -338,7 +338,15 @@ def fetch_market(state):
             seed.append(coin)
         elif rows[-1][0] < hour_start_ms - 3600_000:
             due.append((rows[-1][0], coin))
-    refresh = seed + [c for _, c in sorted(due)][:CANDLE_REFRESH_PER_TICK]
+    # Catch-up: coins already past the staleness limit would be skipped
+    # outright, so refresh all of them in one tick (missed ticks under
+    # the scheduled-run budget left 5/7 coins stale on 2026-12-31 and
+    # the 2-per-tick cap needed 3 ticks to recover). Routine hourly
+    # refreshes stay capped at CANDLE_REFRESH_PER_TICK.
+    stale_due = [c for last, c in sorted(due)
+                 if now - (last + 3600_000) / 1000 > CANDLE_MAX_STALE_S]
+    refresh = seed + [c for _, c in sorted(due)][
+        :max(CANDLE_REFRESH_PER_TICK, len(stale_due))]
     for coin in refresh:
         time.sleep(HL_GAP_S)
         try:
@@ -456,7 +464,12 @@ def target_weights(market):
 # ---------------------------------------------------------------- orders
 
 def fmt_num(x):
-    return f"{x:.8g}"
+    # Plain decimal string, never scientific notation: the venue's
+    # decimal parser refused qty "1e-05" (BTC dust close, HTTP 400
+    # 2026-12-31). 8dp covers the finest qty increment (BTC 0.00001)
+    # and every tick-rounded limit price.
+    s = f"{x:.8f}".rstrip("0").rstrip(".")
+    return s if s not in ("", "-0") else "0"
 
 
 QTY_INCREMENT = {"BTC": 0.00001, "ETH": 0.0001, "SOL": 0.01, "HYPE": 0.01,
@@ -465,7 +478,9 @@ QTY_INCREMENT = {"BTC": 0.00001, "ETH": 0.0001, "SOL": 0.01, "HYPE": 0.01,
 
 def floor_qty(coin, qty):
     inc = QTY_INCREMENT.get(coin, 0.01)
-    return math.floor(qty / inc) * inc
+    # Epsilon: 0.00002 / 0.00001 is 1.999... in float and would floor
+    # a full dust close down to half size.
+    return round(math.floor(qty / inc + 1e-9) * inc, 8)
 
 
 def round_tick(price):
@@ -645,6 +660,10 @@ def tick():
             continue
         coin = symbol.split("-PERP.")[0]
         cost = abs(float(pos.get("cost_basis", 0) or 0))
+        if cost < 25.0:
+            continue  # dust: a stopped dust position must not block
+            # rebalancing the coin toward a real target (BTC -$1 dust
+            # blocked a 41%-of-equity target on 2026-12-31)
         upnl = pos.get("unrealized_pnl")
         if cost > 0 and upnl is not None and float(upnl) / cost <= POSITION_STOP:
             log(f"{coin}: position stop, unrealised {float(upnl):,.0f} "
